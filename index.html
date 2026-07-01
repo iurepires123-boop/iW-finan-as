@@ -1,0 +1,1098 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Finança — Painel Financeiro</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1a1a18">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Finança">
+
+<!-- ╔══════════════════════════════════════════════════════════════╗
+     ║  FIREBASE — substitua as credenciais abaixo                 ║
+     ║  1. console.firebase.google.com → criar projeto             ║
+     ║  2. Authentication → ativar Email/Senha + Google            ║
+     ║  3. Firestore Database → criar (modo produção)              ║
+     ║  4. Regras Firestore:                                        ║
+     ║     match /users/{uid}/{document=**} {                       ║
+     ║       allow read, write: if request.auth.uid == uid;        ║
+     ║     }                                                        ║
+     ║     match /couples/{cid}/{document=**} {                    ║
+     ║       allow read, write: if request.auth != null;           ║
+     ║     }                                                        ║
+     ║  5. Configurações → Seus apps → Web → copie o config        ║
+     ╚══════════════════════════════════════════════════════════════╝ -->
+<script type="module">
+import { initializeApp }                          from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getAuth, createUserWithEmailAndPassword,
+         signInWithEmailAndPassword, onAuthStateChanged,
+         GoogleAuthProvider, signInWithPopup, signOut }
+                                                  from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+import { getFirestore, doc, getDoc, setDoc,
+         onSnapshot, collection, getDocs }        from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+// ▼▼▼ COLE SUAS CREDENCIAIS AQUI ▼▼▼
+const firebaseConfig = {
+  apiKey:"AIzaSyC5uIeDA6WqsSpTChAQZwsUgCHyh5WQC5s",
+  authDomain:"planilha-financeira-db3e7.firebaseapp.com",
+  projectId:"planilha-financeira-db3e7",
+  storageBucket:"planilha-financeira-db3e7.firebasestorage.app",
+  messagingSenderId:"254745705520",
+  appId:"1:254745705520:web:9b5ee8f00f1bb9312341f5",
+  measurementId: "G-ZQMDMY4JFP"
+};
+// ▲▲▲ FIM DAS CREDENCIAIS ▲▲▲
+
+let app, auth, db, currentUser = null;
+let unsubProfile = null, unsubPartner = null;
+
+try {
+  app  = initializeApp(firebaseConfig);
+  auth = getAuth(app);
+  db   = getFirestore(app);
+  window.__fbReady = true;
+} catch(e) {
+  console.warn("Firebase não configurado — modo offline (localStorage)");
+  window.__fbReady = false;
+}
+
+// ── DB helpers ──────────────────────────────────────────────────
+window.DB = {
+  async getUser(uid, key) {
+    if (window.__fbReady) {
+      try {
+        const snap = await getDoc(doc(db, "users", uid, "data", key));
+        return snap.exists() ? snap.data().payload : null;
+      } catch(e) { console.error(e); }
+    }
+    try { const s = localStorage.getItem(`${uid}_${key}`); return s ? JSON.parse(s) : null; } catch(e) { return null; }
+  },
+  async setUser(uid, key, val) {
+    if (window.__fbReady) {
+      try { await setDoc(doc(db, "users", uid, "data", key), { payload: val }); return; } catch(e) { console.error(e); }
+    }
+    try { localStorage.setItem(`${uid}_${key}`, JSON.stringify(val)); } catch(e) {}
+  },
+  async getCouple(cid, key) {
+    if (window.__fbReady) {
+      try {
+        const snap = await getDoc(doc(db, "couples", cid, "data", key));
+        return snap.exists() ? snap.data().payload : null;
+      } catch(e) {}
+    }
+    try { const s = localStorage.getItem(`couple_${cid}_${key}`); return s ? JSON.parse(s) : null; } catch(e) { return null; }
+  },
+  async setCouple(cid, key, val) {
+    if (window.__fbReady) {
+      try { await setDoc(doc(db, "couples", cid, "data", key), { payload: val }); return; } catch(e) {}
+    }
+    try { localStorage.setItem(`couple_${cid}_${key}`, JSON.stringify(val)); } catch(e) {}
+  }
+};
+
+// ── Auth actions expostos ao app ──────────────────────────────
+window.AUTH = {
+  async register(name, email, password) {
+    if (!window.__fbReady) return fakeAuth(name, email);
+    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    return cred.user;
+  },
+  async login(email, password) {
+    if (!window.__fbReady) return fakeAuth('Usuário', email);
+    const cred = await signInWithEmailAndPassword(auth, email, password);
+    return cred.user;
+  },
+  async loginGoogle() {
+    if (!window.__fbReady) return fakeAuth('Usuário Google', 'google@example.com');
+    const provider = new GoogleAuthProvider();
+    const cred = await signInWithPopup(auth, provider);
+    return cred.user;
+  },
+  async logout() {
+    if (window.__fbReady) await signOut(auth);
+    currentUser = null;
+    localStorage.removeItem('offline_user');
+    window.showScreen('auth');
+  }
+};
+
+function fakeAuth(name, email) {
+  const uid = 'offline_' + btoa(email).replace(/=/g,'').slice(0,12);
+  const u = { uid, displayName: name, email };
+  localStorage.setItem('offline_user', JSON.stringify(u));
+  return u;
+}
+
+// ── Auth state ─────────────────────────────────────────────────
+if (window.__fbReady) {
+  onAuthStateChanged(auth, async user => {
+    if (user) {
+      currentUser = user;
+      await window.onUserReady(user);
+    } else {
+      const offline = localStorage.getItem('offline_user');
+      if (offline) { currentUser = JSON.parse(offline); await window.onUserReady(currentUser); }
+      else window.showScreen('auth');
+    }
+  });
+} else {
+  setTimeout(async () => {
+    const offline = localStorage.getItem('offline_user');
+    if (offline) { currentUser = JSON.parse(offline); await window.onUserReady(currentUser); }
+    else window.showScreen('auth');
+  }, 300);
+}
+
+document.dispatchEvent(new Event("fb-init"));
+</script>
+
+<style>
+/* ── RESET & TOKENS ──────────────────────────────────────── */
+*{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg:#f9f9f8;--sur:#fff;--sur2:#f5f5f3;--sur3:#efefec;
+  --brd:rgba(0,0,0,.1);--brd2:rgba(0,0,0,.15);
+  --tx:#1a1a18;--tx2:#888780;--tx3:#b0b0a8;
+  --green:#1D9E75;--green-bg:#E1F5EE;--green-tx:#0F6E56;
+  --amber:#BA7517;--amber-bg:#FAEEDA;--amber-tx:#854F0B;
+  --red:#D85A30;--red-bg:#FAECE7;--red-tx:#993C1D;
+  --iuri-bg:#FCEBEB;--iuri-tx:#7B1113;--iuri-btn:#7B1113;
+  --wit-bg:#F3EBF9;--wit-tx:#4A1060;--wit-btn:#4A1060;
+  --r:10px;
+}
+[data-dark]{
+  --bg:#0f0f0e;--sur:#1a1a18;--sur2:#232320;--sur3:#2c2c29;
+  --brd:rgba(255,255,255,.08);--brd2:rgba(255,255,255,.13);
+  --tx:#f0efeb;--tx2:#888780;--tx3:#555551;
+  --green-bg:#04342C;--green-tx:#5DCAA5;
+  --amber-bg:#412402;--amber-tx:#FAC775;
+  --red-bg:#501313;--red-tx:#F09595;
+  --iuri-bg:#2a0808;--iuri-tx:#F09595;
+  --wit-bg:#1e0d2e;--wit-tx:#C4A0E8;
+}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:var(--bg);color:var(--tx);min-height:100vh;transition:background .2s,color .2s;overflow-x:hidden}
+
+/* ── SCREENS ─────────────────────────────────────────────── */
+.screen{display:none;min-height:100vh}
+.screen.visible{display:flex;flex-direction:column}
+
+/* ── AUTH SCREEN ─────────────────────────────────────────── */
+#authScreen{align-items:center;justify-content:center;padding:1.5rem}
+.auth-box{width:100%;max-width:400px;background:var(--sur);border:0.5px solid var(--brd);border-radius:20px;padding:2rem 1.75rem}
+.auth-logo{display:flex;align-items:center;gap:10px;margin-bottom:2rem;justify-content:center}
+.auth-logo-icon{width:36px;height:36px;border-radius:10px;background:#1a1a18;display:flex;align-items:center;justify-content:center;font-size:18px}
+.auth-logo-txt{font-size:18px;font-weight:600;color:var(--tx)}
+.auth-tabs{display:flex;border:0.5px solid var(--brd);border-radius:var(--r);padding:3px;gap:3px;margin-bottom:1.5rem}
+.auth-tab{flex:1;padding:8px;font-size:13px;border:none;border-radius:8px;background:transparent;color:var(--tx2);cursor:pointer;transition:all .15s}
+.auth-tab.active{background:var(--tx);color:var(--bg);font-weight:500}
+.auth-form{display:none}.auth-form.active{display:block}
+.field{margin-bottom:12px}
+.field label{display:block;font-size:12px;color:var(--tx2);margin-bottom:4px;font-weight:500}
+.field input{width:100%;padding:10px 12px;border:0.5px solid var(--brd2);border-radius:var(--r);background:var(--sur);color:var(--tx);font-size:14px;outline:none;transition:border-color .15s}
+.field input:focus{border-color:var(--tx2)}
+.err-msg{font-size:12px;color:var(--red);margin-bottom:10px;display:none}
+.btn-full{width:100%;padding:11px;font-size:14px;font-weight:500;border:none;border-radius:var(--r);background:var(--tx);color:var(--bg);cursor:pointer;transition:opacity .15s;margin-bottom:8px}
+.btn-full:hover{opacity:.85}
+.btn-outline{width:100%;padding:10px;font-size:13px;border:0.5px solid var(--brd2);border-radius:var(--r);background:transparent;color:var(--tx);cursor:pointer;margin-bottom:8px;transition:background .15s}
+.btn-outline:hover{background:var(--sur2)}
+.divider{display:flex;align-items:center;gap:10px;margin:12px 0;font-size:12px;color:var(--tx3)}
+.divider::before,.divider::after{content:'';flex:1;height:0.5px;background:var(--brd)}
+
+/* ── ONBOARDING SCREEN ───────────────────────────────────── */
+#onboardScreen{align-items:center;justify-content:center;padding:1.5rem}
+.onboard-box{width:100%;max-width:420px}
+.ob-header{text-align:center;margin-bottom:2rem}
+.ob-dots{display:flex;justify-content:center;gap:5px;margin-bottom:1.5rem}
+.ob-dot{width:6px;height:6px;border-radius:50%;background:var(--brd2);transition:all .2s}
+.ob-dot.active{width:20px;border-radius:3px;background:var(--tx)}
+.ob-dot.done{background:var(--green)}
+.ob-title{font-size:22px;font-weight:500;margin-bottom:6px;color:var(--tx)}
+.ob-sub{font-size:14px;color:var(--tx2);line-height:1.5}
+.ob-step{display:none}.ob-step.active{display:block}
+.opt-grid{display:flex;flex-direction:column;gap:8px;margin-bottom:1.5rem}
+.opt{border:1.5px solid var(--brd);border-radius:14px;padding:12px 14px;cursor:pointer;background:var(--sur);transition:border-color .15s;display:flex;align-items:center;gap:12px}
+.opt:hover{border-color:var(--brd2)}
+.opt.sel{border-color:var(--tx);background:var(--sur2)}
+.opt-ico{width:38px;height:38px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0}
+.opt-lbl{font-size:14px;font-weight:500;color:var(--tx)}
+.opt-slb{font-size:12px;color:var(--tx2);margin-top:1px}
+.opt-chk{margin-left:auto;width:20px;height:20px;border-radius:50%;border:1.5px solid var(--brd2);display:flex;align-items:center;justify-content:center;font-size:11px;flex-shrink:0;transition:all .15s}
+.opt.sel .opt-chk{background:var(--tx);border-color:var(--tx);color:var(--bg)}
+.plan-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:1rem}
+.plan{border:1.5px solid var(--brd);border-radius:14px;padding:14px 12px;cursor:pointer;background:var(--sur);text-align:center;position:relative;transition:border-color .15s}
+.plan.sel{border-color:var(--tx);background:var(--sur2)}
+.plan.featured{border-color:var(--green)}
+.plan.featured.sel{background:var(--green-bg)}
+.plan-badge{position:absolute;top:-9px;left:50%;transform:translateX(-50%);background:var(--green);color:#fff;font-size:10px;font-weight:600;padding:2px 10px;border-radius:20px;white-space:nowrap}
+.plan-name{font-size:12px;font-weight:600;margin-bottom:3px;color:var(--tx)}
+.plan-price{font-size:20px;font-weight:500;color:var(--tx)}
+.plan-per{font-size:11px;color:var(--tx2);margin-bottom:8px}
+.plan-feat{font-size:11px;color:var(--tx2);line-height:1.8;text-align:left}
+.plan-feat li{list-style:none;padding-left:14px;position:relative}
+.plan-feat li::before{content:'✓';position:absolute;left:0;color:var(--green);font-weight:600}
+.ob-back{background:none;border:none;color:var(--tx2);font-size:13px;cursor:pointer;display:flex;align-items:center;gap:4px;padding:0;margin-bottom:1.25rem}
+.ob-back:hover{color:var(--tx)}
+.sum-card{background:var(--sur2);border:0.5px solid var(--brd);border-radius:14px;padding:14px;margin-bottom:1.5rem}
+.sum-row{display:flex;justify-content:space-between;font-size:13px;padding:5px 0;border-bottom:0.5px solid var(--brd)}
+.sum-row:last-child{border:none}
+.sum-row span:first-child{color:var(--tx2)}.sum-row span:last-child{font-weight:500}
+.invite-row{display:flex;gap:8px;margin-top:8px}
+.invite-row input{flex:1;padding:8px 10px;border:0.5px solid var(--brd2);border-radius:8px;background:var(--sur);color:var(--tx);font-size:13px;outline:none}
+.invite-row button{padding:8px 12px;background:var(--tx);color:var(--bg);border:none;border-radius:8px;font-size:13px;cursor:pointer}
+
+/* ── APP SHELL ───────────────────────────────────────────── */
+#appScreen{flex-direction:column;padding:0}
+.app-topbar{display:flex;align-items:center;justify-content:space-between;padding:1rem 1.25rem 0;max-width:720px;margin:0 auto;width:100%}
+.app-logo{font-size:14px;font-weight:600;color:var(--tx)}
+.app-actions{display:flex;align-items:center;gap:8px}
+.icon-btn{background:none;border:0.5px solid var(--brd);border-radius:8px;width:32px;height:32px;display:flex;align-items:center;justify-content:center;cursor:pointer;font-size:15px;color:var(--tx2);transition:background .15s}
+.icon-btn:hover{background:var(--sur2);color:var(--tx)}
+.app-content{flex:1;max-width:720px;margin:0 auto;width:100%;padding:1rem 1.25rem 6rem}
+
+/* ── PROFILE PICKER ──────────────────────────────────────── */
+#profilePicker{display:block}
+.picker-greeting{font-size:20px;font-weight:500;margin-bottom:4px}
+.picker-sub{font-size:14px;color:var(--tx2);margin-bottom:1.5rem}
+.picker-grid{display:flex;gap:12px;flex-wrap:wrap}
+.picker-card{flex:1;min-width:130px;border:0.5px solid var(--brd);border-radius:16px;padding:1.25rem 1rem;text-align:center;cursor:pointer;background:var(--sur);transition:border-color .15s,transform .12s}
+.picker-card:hover{border-color:var(--brd2);transform:translateY(-2px)}
+.picker-card:active{transform:scale(.97)}
+.picker-av{width:52px;height:52px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:15px;font-weight:600;margin:0 auto 8px}
+.picker-name{font-size:13px;font-weight:500;color:var(--tx)}
+.picker-hint{font-size:11px;color:var(--tx2);margin-top:2px}
+
+/* ── INDIVIDUAL PANEL ────────────────────────────────────── */
+#indPanel{display:none}
+.panel-topbar{display:flex;align-items:center;gap:10px;margin-bottom:1rem}
+.panel-av{width:30px;height:30px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;flex-shrink:0}
+.panel-name{font-size:14px;font-weight:500;flex:1;color:var(--tx)}
+.back-pill{background:none;border:0.5px solid var(--brd2);border-radius:20px;padding:4px 12px;font-size:12px;color:var(--tx2);cursor:pointer}
+.back-pill:hover{background:var(--sur2);color:var(--tx)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:1rem}
+.metric{background:var(--sur2);border-radius:var(--r);padding:.75rem .9rem;border:0.5px solid var(--brd)}
+.m-lbl{font-size:11px;color:var(--tx2);margin-bottom:3px;text-transform:uppercase;letter-spacing:.4px}
+.m-val{font-size:17px;font-weight:500;color:var(--tx)}
+.m-val.g{color:var(--green)}.m-val.r{color:var(--red)}.m-val.a{color:var(--amber)}
+.tabs{display:flex;gap:2px;border-bottom:0.5px solid var(--brd);margin-bottom:1.25rem}
+.tab{padding:8px 12px;font-size:13px;background:none;border:none;border-bottom:2px solid transparent;color:var(--tx2);cursor:pointer;transition:all .15s}
+.tab.active{color:var(--tx);border-bottom-color:var(--tx);font-weight:500}
+.tab:hover:not(.active){color:var(--tx)}
+.panel-section{display:none}.panel-section.visible{display:block}
+.card{background:var(--sur);border:0.5px solid var(--brd);border-radius:14px;padding:1rem 1.25rem;margin-bottom:1rem}
+.c-title{font-size:13px;font-weight:500;margin-bottom:.85rem;color:var(--tx)}
+.row{display:flex;gap:8px;margin-bottom:8px;align-items:center}
+.row label{font-size:12px;color:var(--tx2);min-width:105px}
+.row input,.row select{flex:1;font-size:13px;padding:6px 10px;border:0.5px solid var(--brd2);border-radius:8px;background:var(--sur);color:var(--tx);outline:none}
+.row input:focus,.row select:focus{border-color:var(--tx2)}
+.add-btn{width:100%;margin-top:6px;padding:9px;font-size:13px;font-weight:500;border-radius:8px;border:none;cursor:pointer;transition:opacity .15s}
+.add-btn:hover{opacity:.85}
+.del-btn{background:none;border:none;color:var(--tx3);cursor:pointer;padding:4px 6px;border-radius:6px;font-size:15px;transition:color .15s}
+.del-btn:hover{color:var(--red)}
+.item-list{display:flex;flex-direction:column;gap:7px}
+.item{display:flex;align-items:center;gap:9px;padding:10px 12px;border:0.5px solid var(--brd);border-radius:var(--r);background:var(--sur)}
+.i-name{flex:1;font-size:13px;font-weight:500;color:var(--tx)}
+.i-sub{font-size:12px;color:var(--tx2);margin-top:1px}
+.badge{font-size:11px;padding:2px 8px;border-radius:20px;white-space:nowrap;font-weight:500}
+.badge.g{background:var(--green-bg);color:var(--green-tx)}
+.badge.r{background:var(--red-bg);color:var(--red-tx)}
+.badge.a{background:var(--amber-bg);color:var(--amber-tx)}
+.badge.iuri{background:var(--iuri-bg);color:var(--iuri-tx)}
+.badge.witoria{background:var(--wit-bg);color:var(--wit-tx)}
+.pbar{height:5px;border-radius:3px;background:var(--sur2);margin-top:5px;overflow:hidden;border:0.5px solid var(--brd)}
+.pfill{height:100%;border-radius:3px;transition:width .4s}
+.meta-card{background:var(--sur);border:0.5px solid var(--brd);border-radius:14px;padding:1rem 1.25rem;margin-bottom:9px}
+.meta-head{display:flex;align-items:flex-start;gap:9px;margin-bottom:8px}
+.meta-stats{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-top:8px}
+.ms{background:var(--sur2);border-radius:8px;padding:7px 9px;border:0.5px solid var(--brd)}
+.ms-lbl{font-size:11px;color:var(--tx2);margin-bottom:1px}
+.ms-val{font-size:13px;font-weight:500;color:var(--tx)}
+.ms-val.g{color:var(--green)}.ms-val.a{color:var(--amber)}.ms-val.r{color:var(--red)}
+.alert-bar{border-radius:0 8px 8px 0;padding:7px 12px;font-size:12px;margin-top:7px;border-left:3px solid var(--amber);background:var(--amber-bg);color:var(--amber-tx)}
+.alert-bar.ok{border-color:var(--green);background:var(--green-bg);color:var(--green-tx)}
+.alert-bar.bad{border-color:var(--red);background:var(--red-bg);color:var(--red-tx)}
+.pills{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px}
+.pill{padding:4px 11px;border-radius:20px;font-size:12px;border:0.5px solid var(--brd2);background:transparent;color:var(--tx2);cursor:pointer;transition:all .15s}
+.pill.active{background:var(--tx);color:var(--bg);border-color:transparent}
+.sbox{border-left:3px solid var(--green);border-radius:0 8px 8px 0;padding:10px 14px;margin-bottom:8px;background:var(--sur2);border-top:0.5px solid var(--brd);border-right:0.5px solid var(--brd);border-bottom:0.5px solid var(--brd)}
+.sbox.warn{border-left-color:var(--amber)}.sbox.bad{border-left-color:var(--red)}
+.sbox-lbl{font-size:11px;color:var(--tx2);margin-bottom:3px;text-transform:uppercase;letter-spacing:.4px}
+.sbox-val{font-size:16px;font-weight:500}
+.chart-wrap{position:relative;height:190px;margin-bottom:.5rem}
+.empty{text-align:center;padding:2rem;color:var(--tx3);font-size:13px}
+
+/* ── CASAL PANEL ─────────────────────────────────────────── */
+#casalPanel{display:none}
+.sec-div{display:flex;align-items:center;gap:10px;margin:1.25rem 0 1rem;font-size:12px;font-weight:500;color:var(--tx2)}
+.sec-div::before,.sec-div::after{content:'';flex:1;height:0.5px;background:var(--brd)}
+.profile-strip{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:.5rem}
+.ps-card{border:0.5px solid var(--brd);border-radius:14px;padding:.9rem;background:var(--sur)}
+.ps-head{display:flex;align-items:center;gap:8px;margin-bottom:8px;padding-bottom:8px;border-bottom:0.5px solid var(--brd)}
+.mini-av{width:26px;height:26px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:600;flex-shrink:0}
+.ms-stat{font-size:11px;color:var(--tx2);margin-bottom:1px}
+.ms-val2{font-size:13px;font-weight:500;color:var(--tx);margin-bottom:6px}
+
+/* ── BOTTOM NAV (mobile) ─────────────────────────────────── */
+.bottom-nav{position:fixed;bottom:0;left:0;right:0;background:var(--sur);border-top:0.5px solid var(--brd);display:flex;justify-content:space-around;padding:.5rem 0 calc(.5rem + env(safe-area-inset-bottom));z-index:100;display:none}
+#appScreen.visible ~ .bottom-nav{display:flex}
+.nav-btn{background:none;border:none;display:flex;flex-direction:column;align-items:center;gap:2px;cursor:pointer;padding:4px 12px;color:var(--tx2);font-size:11px;transition:color .15s}
+.nav-btn.active{color:var(--tx);font-weight:500}
+.nav-btn .nav-ico{font-size:20px}
+</style>
+</head>
+<body>
+
+<!-- ══════════════════════════════════════════════════════════
+     AUTH SCREEN
+══════════════════════════════════════════════════════════ -->
+<div class="screen" id="authScreen">
+  <div class="auth-box">
+    <div class="auth-logo">
+      <div class="auth-logo-icon">💰</div>
+      <div class="auth-logo-txt">Finança</div>
+    </div>
+    <div class="auth-tabs">
+      <button class="auth-tab active" onclick="switchAuthTab('login')">Entrar</button>
+      <button class="auth-tab" onclick="switchAuthTab('register')">Criar conta</button>
+    </div>
+
+    <div class="auth-form active" id="loginForm">
+      <div class="field"><label>E-mail</label><input id="loginEmail" type="email" placeholder="seu@email.com"></div>
+      <div class="field"><label>Senha</label><input id="loginPass" type="password" placeholder="Sua senha"></div>
+      <div class="err-msg" id="loginErr"></div>
+      <button class="btn-full" onclick="doLogin()">Entrar</button>
+      <div class="divider">ou</div>
+      <button class="btn-outline" onclick="doGoogle()">Entrar com Google</button>
+    </div>
+
+    <div class="auth-form" id="registerForm">
+      <div class="field"><label>Nome completo</label><input id="regName" type="text" placeholder="Seu nome"></div>
+      <div class="field"><label>E-mail</label><input id="regEmail" type="email" placeholder="seu@email.com"></div>
+      <div class="field"><label>Senha</label><input id="regPass" type="password" placeholder="Mínimo 8 caracteres"></div>
+      <div class="err-msg" id="regErr"></div>
+      <button class="btn-full" onclick="doRegister()">Criar conta grátis</button>
+      <div class="divider">ou</div>
+      <button class="btn-outline" onclick="doGoogle()">Continuar com Google</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════
+     ONBOARDING SCREEN
+══════════════════════════════════════════════════════════ -->
+<div class="screen" id="onboardScreen">
+  <div class="onboard-box" style="max-width:440px;margin:auto;padding:1.5rem">
+
+    <!-- Step 1: situação -->
+    <div class="ob-step active" id="ob1">
+      <div class="ob-dots"><div class="ob-dot active"></div><div class="ob-dot"></div><div class="ob-dot"></div><div class="ob-dot"></div></div>
+      <div class="ob-header"><div class="ob-title" id="ob1Title">Olá! Qual é a sua situação?</div><div class="ob-sub">Vamos personalizar o painel pra você</div></div>
+      <div class="opt-grid">
+        <div class="opt" onclick="pickSit('solteiro',this)"><div class="opt-ico" style="background:var(--sur3)">🙋</div><div><div class="opt-lbl">Solteiro(a)</div><div class="opt-slb">Painel individual</div></div><div class="opt-chk"></div></div>
+        <div class="opt" onclick="pickSit('namorando',this)"><div class="opt-ico" style="background:#fdf0f0">💑</div><div><div class="opt-lbl">Namorando</div><div class="opt-slb">Posso compartilhar</div></div><div class="opt-chk"></div></div>
+        <div class="opt" onclick="pickSit('casado',this)"><div class="opt-ico" style="background:#f0f5ff">💍</div><div><div class="opt-lbl">Casado(a)</div><div class="opt-slb">Painel compartilhado</div></div><div class="opt-chk"></div></div>
+        <div class="opt" onclick="pickSit('familia',this)"><div class="opt-ico" style="background:#f0fdf5">👨‍👩‍👧</div><div><div class="opt-lbl">Família</div><div class="opt-slb">Múltiplos membros</div></div><div class="opt-chk"></div></div>
+      </div>
+      <button class="btn-full" id="ob1Btn" onclick="obGo(2)" style="opacity:.4;pointer-events:none">Continuar</button>
+    </div>
+
+    <!-- Step 2: modo -->
+    <div class="ob-step" id="ob2">
+      <div class="ob-dots"><div class="ob-dot done"></div><div class="ob-dot active"></div><div class="ob-dot"></div><div class="ob-dot"></div></div>
+      <button class="ob-back" onclick="obGo(1)">← Voltar</button>
+      <div class="ob-header"><div class="ob-title" id="ob2Title">Como quer usar?</div><div class="ob-sub">Você pode mudar isso depois nas configurações</div></div>
+      <div class="opt-grid" id="modeGrid">
+        <div class="opt" onclick="pickMode('individual',this)"><div class="opt-ico" style="background:var(--sur3)">👤</div><div><div class="opt-lbl">Só eu</div><div class="opt-slb">Painel individual</div></div><div class="opt-chk"></div></div>
+        <div class="opt" onclick="pickMode('casal',this)"><div class="opt-ico" style="background:#f0f5ff">👫</div><div><div class="opt-lbl">Eu e parceiro(a)</div><div class="opt-slb">Perfis + metas conjuntas</div></div><div class="opt-chk"></div></div>
+      </div>
+      <div id="inviteSection" style="display:none;margin-bottom:1rem">
+        <div class="card" style="margin-bottom:0">
+          <div class="c-title">Convidar parceiro(a) <span style="font-size:11px;color:var(--tx2);font-weight:400">(opcional)</span></div>
+          <div class="invite-row">
+            <input type="email" id="partnerEmailInput" placeholder="email do parceiro(a)">
+            <button onclick="copyInvite()">Copiar link</button>
+          </div>
+          <div style="font-size:11px;color:var(--tx2);margin-top:6px">Você pode fazer isso depois nas configurações</div>
+        </div>
+      </div>
+      <button class="btn-full" id="ob2Btn" onclick="obGo(3)" style="opacity:.4;pointer-events:none">Continuar</button>
+      <button class="btn-outline" style="margin-top:6px" onclick="obGo(3)">Pular por agora</button>
+    </div>
+
+    <!-- Step 3: plano -->
+    <div class="ob-step" id="ob3">
+      <div class="ob-dots"><div class="ob-dot done"></div><div class="ob-dot done"></div><div class="ob-dot active"></div><div class="ob-dot"></div></div>
+      <button class="ob-back" onclick="obGo(2)">← Voltar</button>
+      <div class="ob-header"><div class="ob-title">Escolha seu plano</div><div class="ob-sub">Comece grátis — faça upgrade quando quiser</div></div>
+      <div class="plan-grid">
+        <div class="plan sel" id="pFree" onclick="pickPlan('free',this)">
+          <div class="plan-name">Grátis</div><div class="plan-price">R$0</div><div class="plan-per">sempre grátis</div>
+          <ul class="plan-feat"><li>1 perfil</li><li>Gastos ilimitados</li><li>Até 3 metas</li><li>Resumo mensal</li></ul>
+        </div>
+        <div class="plan featured" id="pPro" onclick="pickPlan('pro',this)">
+          <div class="plan-badge">Popular</div>
+          <div class="plan-name">Pro</div><div class="plan-price">R$19</div><div class="plan-per">/mês</div>
+          <ul class="plan-feat"><li>2 perfis (casal)</li><li>Metas ilimitadas</li><li>Metas conjuntas</li><li>Sincronização</li><li>Relatórios PDF</li></ul>
+        </div>
+      </div>
+      <div class="plan" id="pFam" onclick="pickPlan('familia',this)" style="display:flex;align-items:center;margin-bottom:1rem;text-align:left;padding:12px 14px;gap:12px">
+        <div style="flex:1"><div class="plan-name">Família</div><div style="font-size:11px;color:var(--tx2)">Até 4 membros · metas por grupo</div></div>
+        <div style="text-align:right"><div style="font-size:17px;font-weight:500;color:var(--tx)">R$29<span style="font-size:11px;color:var(--tx2)">/mês</span></div></div>
+      </div>
+      <button class="btn-full" onclick="obGo(4)">Começar agora</button>
+    </div>
+
+    <!-- Step 4: resumo -->
+    <div class="ob-step" id="ob4">
+      <div class="ob-dots"><div class="ob-dot done"></div><div class="ob-dot done"></div><div class="ob-dot done"></div><div class="ob-dot active"></div></div>
+      <div style="text-align:center;padding:1rem 0 1.5rem">
+        <div style="font-size:40px;margin-bottom:.75rem">✅</div>
+        <div class="ob-title" id="ob4Title">Tudo configurado!</div>
+        <div class="ob-sub">Seu painel está pronto</div>
+      </div>
+      <div class="sum-card">
+        <div class="sum-row"><span>Nome</span><span id="sumName">—</span></div>
+        <div class="sum-row"><span>Situação</span><span id="sumSit">—</span></div>
+        <div class="sum-row"><span>Modo</span><span id="sumMode">—</span></div>
+        <div class="sum-row"><span>Plano</span><span id="sumPlan">Grátis</span></div>
+      </div>
+      <button class="btn-full" onclick="finishOnboard()">Abrir meu painel →</button>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════
+     APP SCREEN
+══════════════════════════════════════════════════════════ -->
+<div class="screen" id="appScreen">
+  <div class="app-topbar">
+    <div class="app-logo">💰 Finança</div>
+    <div class="app-actions">
+      <button class="icon-btn" onclick="toggleDark()" id="darkBtn" title="Alternar tema">🌙</button>
+      <button class="icon-btn" onclick="doLogout()" title="Sair">↩</button>
+    </div>
+  </div>
+
+  <div class="app-content">
+
+    <!-- PROFILE PICKER -->
+    <div id="profilePicker">
+      <div class="picker-greeting" id="pickerGreeting">Bom dia!</div>
+      <div class="picker-sub" id="pickerSub">Selecione um perfil para começar</div>
+      <div class="picker-grid" id="pickerGrid"></div>
+    </div>
+
+    <!-- INDIVIDUAL PANEL -->
+    <div id="indPanel">
+      <div class="panel-topbar">
+        <div class="panel-av" id="panelAv"></div>
+        <div class="panel-name" id="panelName"></div>
+        <button class="back-pill" onclick="backToPicker()">← Perfis</button>
+      </div>
+      <div class="metrics">
+        <div class="metric"><div class="m-lbl">Gastos/mês</div><div class="m-val r" id="mGastos">R$ 0,00</div></div>
+        <div class="metric"><div class="m-lbl">Renda</div><div class="m-val g" id="mRenda">—</div></div>
+        <div class="metric"><div class="m-lbl">Saldo livre</div><div class="m-val a" id="mSaldo">—</div></div>
+      </div>
+      <div class="tabs">
+        <button class="tab active" onclick="switchTab('gastos')">💸 Gastos</button>
+        <button class="tab" onclick="switchTab('metas')">🎯 Metas</button>
+        <button class="tab" onclick="switchTab('dividas')">💳 Dívidas</button>
+        <button class="tab" onclick="switchTab('resumo')">📊 Resumo</button>
+      </div>
+
+      <!-- GASTOS -->
+      <div class="panel-section visible" id="sec-gastos">
+        <div class="card"><div class="c-title">Renda mensal</div>
+          <div class="row"><label>Renda líquida</label><input type="number" id="rendaInput" placeholder="Ex: 5000" oninput="salvarRenda()"></div>
+        </div>
+        <div class="card"><div class="c-title">Novo gasto</div>
+          <div class="row"><label>Descrição</label><input type="text" id="gDesc" placeholder="Ex: Supermercado"></div>
+          <div class="row"><label>Valor (R$)</label><input type="number" id="gVal" placeholder="Ex: 150"></div>
+          <div class="row"><label>Categoria</label>
+            <select id="gCat">
+              <option value="alimentacao">Alimentação</option><option value="transporte">Transporte</option>
+              <option value="moradia">Moradia</option><option value="saude">Saúde</option>
+              <option value="lazer">Lazer</option><option value="educacao">Educação</option>
+              <option value="vestuario">Vestuário</option><option value="outros">Outros</option>
+            </select>
+          </div>
+          <div class="row"><label>Data</label><input type="date" id="gData"></div>
+          <button class="add-btn" id="addGastoBtn" onclick="addGasto()">Registrar gasto</button>
+        </div>
+        <div class="pills" id="catPills">
+          <button class="pill active" onclick="filtCat('todas',this)">Todas</button>
+          <button class="pill" onclick="filtCat('alimentacao',this)">Alimentação</button>
+          <button class="pill" onclick="filtCat('transporte',this)">Transporte</button>
+          <button class="pill" onclick="filtCat('moradia',this)">Moradia</button>
+          <button class="pill" onclick="filtCat('saude',this)">Saúde</button>
+          <button class="pill" onclick="filtCat('lazer',this)">Lazer</button>
+          <button class="pill" onclick="filtCat('outros',this)">Outros</button>
+        </div>
+        <div class="item-list" id="gastosList"></div>
+      </div>
+
+      <!-- METAS -->
+      <div class="panel-section" id="sec-metas">
+        <div class="card"><div class="c-title">Nova meta individual</div>
+          <div class="row"><label>Nome</label><input type="text" id="mNome" placeholder="Ex: Reserva de emergência"></div>
+          <div class="row"><label>Tipo</label>
+            <select id="mTipo">
+              <option value="reserva">Reserva de emergência</option><option value="viagem">Viagem</option>
+              <option value="compra">Compra</option><option value="investimento">Investimento</option><option value="outro">Outro</option>
+            </select>
+          </div>
+          <div class="row"><label>Valor total (R$)</label><input type="number" id="mValor" placeholder="Ex: 3000"></div>
+          <div class="row"><label>Já guardei (R$)</label><input type="number" id="mGuardado" placeholder="Ex: 500"></div>
+          <div class="row"><label>Prazo</label><input type="month" id="mPrazo"></div>
+          <button class="add-btn" id="addMetaBtn" onclick="addMeta()">Adicionar meta</button>
+        </div>
+        <div id="metasList"></div>
+      </div>
+
+      <!-- DÍVIDAS -->
+      <div class="panel-section" id="sec-dividas">
+        <div class="card"><div class="c-title">Nova dívida</div>
+          <div class="row"><label>Credor</label><input type="text" id="dNome" placeholder="Ex: Cartão Nubank"></div>
+          <div class="row"><label>Total (R$)</label><input type="number" id="dTotal" placeholder="Ex: 2000"></div>
+          <div class="row"><label>Já paguei (R$)</label><input type="number" id="dPago" placeholder="Ex: 300"></div>
+          <div class="row"><label>Parcela/mês (R$)</label><input type="number" id="dParcela" placeholder="Ex: 200"></div>
+          <div class="row"><label>Juros % a.m.</label><input type="number" id="dJuros" placeholder="Ex: 2.5"></div>
+          <button class="add-btn" id="addDivBtn" onclick="addDivida()">Cadastrar dívida</button>
+        </div>
+        <div class="item-list" id="dividasList"></div>
+      </div>
+
+      <!-- RESUMO -->
+      <div class="panel-section" id="sec-resumo">
+        <div class="card"><div class="c-title">Diagnóstico financeiro</div><div id="resumoContent"><div class="empty">Informe sua renda na aba Gastos.</div></div></div>
+        <div class="card" id="chartCard" style="display:none"><div class="c-title">Gastos por categoria</div><div class="chart-wrap"><canvas id="catChart"></canvas></div></div>
+      </div>
+    </div>
+
+    <!-- CASAL PANEL -->
+    <div id="casalPanel">
+      <div class="panel-topbar">
+        <div style="font-size:20px">👫</div>
+        <div class="panel-name">Visão do casal</div>
+        <button class="back-pill" onclick="backToPicker()">← Perfis</button>
+      </div>
+      <div class="metrics">
+        <div class="metric"><div class="m-lbl">Renda total</div><div class="m-val g" id="cRenda">—</div></div>
+        <div class="metric"><div class="m-lbl">Gastos totais</div><div class="m-val r" id="cGastos">—</div></div>
+        <div class="metric"><div class="m-lbl">Saldo do casal</div><div class="m-val a" id="cSaldo">—</div></div>
+      </div>
+      <div class="sec-div">Perfis individuais</div>
+      <div class="profile-strip" id="profileStrip"></div>
+      <div class="sec-div">Dívidas — <span id="casalN1">Perfil 1</span></div>
+      <div class="item-list" id="cDiv1"></div>
+      <div class="sec-div">Dívidas — <span id="casalN2">Perfil 2</span></div>
+      <div class="item-list" id="cDiv2"></div>
+      <div class="sec-div">Metas individuais — <span id="casalM1">Perfil 1</span></div>
+      <div id="cMeta1"></div>
+      <div class="sec-div">Metas individuais — <span id="casalM2">Perfil 2</span></div>
+      <div id="cMeta2"></div>
+      <div class="sec-div">Metas conjuntas do casal</div>
+      <div class="card"><div class="c-title">Nova meta conjunta</div>
+        <div class="row"><label>Nome</label><input type="text" id="cmNome" placeholder="Ex: Viagem para Europa"></div>
+        <div class="row"><label>Tipo</label>
+          <select id="cmTipo">
+            <option value="viagem">Viagem</option><option value="imovel">Imóvel</option>
+            <option value="reserva">Reserva de emergência</option><option value="compra">Compra</option><option value="outro">Outro</option>
+          </select>
+        </div>
+        <div class="row"><label>Valor total (R$)</label><input type="number" id="cmValor" placeholder="Ex: 15000"></div>
+        <div class="row"><label>Já guardaram (R$)</label><input type="number" id="cmGuardado" placeholder="Ex: 2000"></div>
+        <div class="row"><label>Prazo</label><input type="month" id="cmPrazo"></div>
+        <button class="add-btn" style="background:#1a1a18;color:#fff" onclick="addMetaConjunta()">Adicionar meta conjunta</button>
+      </div>
+      <div id="cMetasConj"></div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<script>
+// ═══════════════════════════════════════════════════════════
+// CONSTANTES & ESTADO GLOBAL
+// ═══════════════════════════════════════════════════════════
+const CATS   = {alimentacao:'Alimentação',transporte:'Transporte',moradia:'Moradia',saude:'Saúde',lazer:'Lazer',educacao:'Educação',vestuario:'Vestuário',outros:'Outros'};
+const CATCLR = {alimentacao:'#1D9E75',transporte:'#378ADD',moradia:'#7F77DD',saude:'#D85A30',lazer:'#D4537E',educacao:'#3B6D11',vestuario:'#BA7517',outros:'#888780'};
+const TIPOS  = {reserva:'🛡️',viagem:'✈️',compra:'🛍️',investimento:'📈',imovel:'🏠',outro:'🎯'};
+const SITLBL = {solteiro:'Solteiro(a)',namorando:'Namorando',casado:'Casado(a)',familia:'Família'};
+const MODLBL = {individual:'Individual',casal:'Casal'};
+
+const PROFILES = {
+  iuri:    {label:'Iuri',    ini:'IU', bg:'var(--iuri-bg)', color:'var(--iuri-tx)', btn:'#7B1113', btnC:'#fff'},
+  witoria: {label:'Witoria', ini:'WI', bg:'var(--wit-bg)',  color:'var(--wit-tx)',  btn:'#4A1060', btnC:'#fff'},
+};
+
+let USER        = null;   // { uid, displayName, email }
+let PROFILE_CFG = null;   // onboarding config saved to DB
+let curProfile  = null;   // 'iuri' | 'witoria' | 'casal'
+let state       = emptyState();
+let catFilter   = 'todas';
+let chartObj    = null;
+let dark        = false;
+
+// onboarding tmp
+let obSit='', obMode='', obPlan='free';
+
+function emptyState(){return{renda:0,gastos:[],metas:[],dividas:[]};}
+
+// ═══════════════════════════════════════════════════════════
+// UTILS
+// ═══════════════════════════════════════════════════════════
+function fmt(n){return 'R$\u00a0'+Number(n).toLocaleString('pt-BR',{minimumFractionDigits:2,maximumFractionDigits:2});}
+function pct(n){return Number(n).toFixed(1)+'%';}
+function greet(){const h=new Date().getHours();return h<12?'Bom dia':h<18?'Boa tarde':'Boa noite';}
+function showScreen(name){
+  document.querySelectorAll('.screen').forEach(s=>s.classList.remove('visible'));
+  document.getElementById(name+'Screen').classList.add('visible');
+}
+function toggleDark(){
+  dark=!dark;
+  document.documentElement.toggleAttribute('data-dark',dark);
+  document.getElementById('darkBtn').textContent=dark?'☀️':'🌙';
+  if(chartObj){chartObj.destroy();chartObj=null;if(document.getElementById('sec-resumo').classList.contains('visible'))renderResumo();}
+}
+function qs(id){return document.getElementById(id);}
+
+// ═══════════════════════════════════════════════════════════
+// AUTH FLOW
+// ═══════════════════════════════════════════════════════════
+function switchAuthTab(tab){
+  document.querySelectorAll('.auth-tab').forEach((b,i)=>b.classList.toggle('active',['login','register'][i]===tab));
+  document.querySelectorAll('.auth-form').forEach((f,i)=>f.classList.toggle('active',['loginForm','registerForm'][i]===(tab==='login'?'loginForm':'registerForm')));
+}
+async function doLogin(){
+  const email=qs('loginEmail').value.trim(),pass=qs('loginPass').value;
+  const err=qs('loginErr');err.style.display='none';
+  if(!email||!pass){err.textContent='Preencha email e senha.';err.style.display='block';return;}
+  try{const user=await window.AUTH.login(email,pass);await window.onUserReady(user);}
+  catch(e){err.textContent='Email ou senha incorretos.';err.style.display='block';}
+}
+async function doRegister(){
+  const name=qs('regName').value.trim(),email=qs('regEmail').value.trim(),pass=qs('regPass').value;
+  const err=qs('regErr');err.style.display='none';
+  if(!name||!email||!pass){err.textContent='Preencha todos os campos.';err.style.display='block';return;}
+  if(pass.length<8){err.textContent='Senha deve ter mínimo 8 caracteres.';err.style.display='block';return;}
+  try{
+    const user=await window.AUTH.register(name,email,pass);
+    user.displayName=user.displayName||name;
+    await window.onUserReady(user);
+  }catch(e){err.textContent='Este e-mail já está em uso.';err.style.display='block';}
+}
+async function doGoogle(){
+  try{const user=await window.AUTH.loginGoogle();await window.onUserReady(user);}
+  catch(e){console.error(e);}
+}
+async function doLogout(){if(window.AUTH)await window.AUTH.logout();}
+
+// ═══════════════════════════════════════════════════════════
+// USER READY — chamado após login/auth
+// ═══════════════════════════════════════════════════════════
+window.onUserReady = async function(user){
+  USER = user;
+  const cfg = await window.DB.getUser(user.uid,'profile_config');
+  if(cfg && cfg.onboardDone){
+    PROFILE_CFG = cfg;
+    buildPicker();
+    showScreen('app');
+  } else {
+    const firstName = (user.displayName||'').split(' ')[0]||'você';
+    qs('ob1Title').textContent = 'Olá, '+firstName+'! Qual é a sua situação?';
+    showScreen('onboard');
+  }
+};
+window.showScreen = showScreen;
+
+// ═══════════════════════════════════════════════════════════
+// ONBOARDING
+// ═══════════════════════════════════════════════════════════
+function obGo(n){
+  document.querySelectorAll('.ob-step').forEach(s=>s.classList.remove('active'));
+  qs('ob'+n).classList.add('active');
+  if(n===4) fillSummary();
+}
+function pickSit(s,el){
+  obSit=s;
+  document.querySelectorAll('#ob1 .opt').forEach(o=>{o.classList.remove('sel');o.querySelector('.opt-chk').textContent='';});
+  el.classList.add('sel');el.querySelector('.opt-chk').textContent='✓';
+  const btn=qs('ob1Btn');btn.style.opacity='1';btn.style.pointerEvents='auto';
+  qs('ob2Title').textContent=s==='solteiro'?'Como prefere usar?':'Como quer usar com seu parceiro(a)?';
+}
+function pickMode(m,el){
+  obMode=m;
+  document.querySelectorAll('#ob2 .opt').forEach(o=>{o.classList.remove('sel');o.querySelector('.opt-chk').textContent='';});
+  el.classList.add('sel');el.querySelector('.opt-chk').textContent='✓';
+  qs('inviteSection').style.display=m==='casal'?'block':'none';
+  const btn=qs('ob2Btn');btn.style.opacity='1';btn.style.pointerEvents='auto';
+}
+function pickPlan(p,el){
+  obPlan=p;
+  document.querySelectorAll('.plan').forEach(o=>o.classList.remove('sel'));
+  el.classList.add('sel');
+}
+function copyInvite(){alert('Link de convite copiado! (Em produção geraria um link real)');}
+function fillSummary(){
+  const n=(USER?.displayName||'').split(' ')[0]||'você';
+  qs('ob4Title').textContent='Tudo pronto, '+n+'!';
+  qs('sumName').textContent=USER?.displayName||'—';
+  qs('sumSit').textContent=SITLBL[obSit]||'—';
+  qs('sumMode').textContent=MODLBL[obMode]||'Individual';
+  qs('sumPlan').textContent={free:'Grátis',pro:'Pro — R$19/mês',familia:'Família — R$29/mês'}[obPlan]||'Grátis';
+}
+async function finishOnboard(){
+  const cfg={onboardDone:true,situacao:obSit,modo:obMode,plano:obPlan,
+    displayName:USER?.displayName||'',
+    profiles:obMode==='casal'?['iuri','witoria']:['individual'],
+    createdAt:new Date().toISOString()};
+  if(USER) await window.DB.setUser(USER.uid,'profile_config',cfg);
+  PROFILE_CFG=cfg;
+  buildPicker();
+  showScreen('app');
+}
+
+// ═══════════════════════════════════════════════════════════
+// PROFILE PICKER
+// ═══════════════════════════════════════════════════════════
+function buildPicker(){
+  const name=(USER?.displayName||'').split(' ')[0]||'';
+  qs('pickerGreeting').textContent=greet()+(name?', '+name+'!':'!');
+  const modo=PROFILE_CFG?.modo||'individual';
+  qs('pickerSub').textContent=modo==='casal'?'Selecione um perfil para começar':'Seu painel pessoal';
+  const grid=qs('pickerGrid');grid.innerHTML='';
+  if(modo==='casal'){
+    ['iuri','witoria'].forEach(p=>{
+      const cfg=PROFILES[p];
+      const card=document.createElement('div');card.className='picker-card';
+      card.innerHTML=`<div class="picker-av" style="background:${cfg.bg};color:${cfg.color}">${cfg.ini}</div><div class="picker-name">${cfg.label}</div><div class="picker-hint">Painel individual</div>`;
+      card.onclick=()=>openProfile(p);grid.appendChild(card);
+    });
+    const couple=document.createElement('div');couple.className='picker-card';
+    couple.innerHTML=`<div class="picker-av" style="background:var(--sur3);color:var(--tx2);font-size:22px">👫</div><div class="picker-name">Casal</div><div class="picker-hint">Visão geral</div>`;
+    couple.onclick=()=>openCasal();grid.appendChild(couple);
+  } else {
+    const card=document.createElement('div');card.className='picker-card';
+    card.innerHTML=`<div class="picker-av" style="background:var(--sur3);color:var(--tx2);font-size:22px">👤</div><div class="picker-name">${USER?.displayName||'Meu painel'}</div><div class="picker-hint">Painel pessoal</div>`;
+    card.onclick=()=>openProfile('individual');grid.appendChild(card);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// PROFILE → INDIVIDUAL PANEL
+// ═══════════════════════════════════════════════════════════
+async function openProfile(profileKey){
+  curProfile=profileKey;
+  const stateKey=profileKey==='individual'?(USER?.uid||'guest'):profileKey;
+  const saved=await window.DB.getUser(USER?.uid||'guest','state_'+stateKey);
+  state=saved||emptyState();
+  const cfg=PROFILES[profileKey]||{label:USER?.displayName||'Meu perfil',ini:'ME',bg:'var(--sur3)',color:'var(--tx2)',btn:'#1a1a18',btnC:'#fff'};
+  const av=qs('panelAv');
+  av.textContent=cfg.ini;av.style.background=cfg.bg;av.style.color=cfg.color;
+  qs('panelName').textContent=cfg.label;
+  ['addGastoBtn','addMetaBtn','addDivBtn'].forEach(id=>{
+    qs(id).style.background=cfg.btn;qs(id).style.color=cfg.btnC;
+  });
+  qs('rendaInput').value=state.renda||'';
+  qs('gData').value=new Date().toISOString().slice(0,10);
+  qs('profilePicker').style.display='none';
+  qs('casalPanel').style.display='none';
+  qs('indPanel').style.display='block';
+  catFilter='todas';
+  document.querySelectorAll('.pill').forEach(b=>b.classList.toggle('active',b.textContent==='Todas'));
+  switchTab('gastos');renderAll();
+}
+
+function backToPicker(){
+  qs('indPanel').style.display='none';
+  qs('casalPanel').style.display='none';
+  qs('profilePicker').style.display='block';
+  curProfile=null;
+  if(chartObj){chartObj.destroy();chartObj=null;}
+}
+
+async function saveState(){
+  const stateKey=curProfile==='individual'?(USER?.uid||'guest'):curProfile;
+  await window.DB.setUser(USER?.uid||'guest','state_'+stateKey,state);
+}
+
+function salvarRenda(){
+  state.renda=parseFloat(qs('rendaInput').value)||0;
+  saveState();updateMetrics();
+  if(qs('sec-metas').classList.contains('visible'))renderMetas();
+}
+
+// ═══════════════════════════════════════════════════════════
+// TABS
+// ═══════════════════════════════════════════════════════════
+function switchTab(t){
+  document.querySelectorAll('.tab').forEach((b,i)=>b.classList.toggle('active',['gastos','metas','dividas','resumo'][i]===t));
+  document.querySelectorAll('.panel-section').forEach(s=>s.classList.remove('visible'));
+  qs('sec-'+t).classList.add('visible');
+  if(t==='resumo')renderResumo();
+}
+
+// ═══════════════════════════════════════════════════════════
+// GASTOS
+// ═══════════════════════════════════════════════════════════
+async function addGasto(){
+  const d=qs('gDesc').value.trim(),v=parseFloat(qs('gVal').value),c=qs('gCat').value,dt=qs('gData').value;
+  if(!d||!v||v<=0){alert('Preencha descrição e valor.');return;}
+  state.gastos.push({id:Date.now(),descricao:d,valor:v,categoria:c,data:dt});
+  qs('gDesc').value='';qs('gVal').value='';
+  await saveState();renderGastos();updateMetrics();
+}
+async function delGasto(id){state.gastos=state.gastos.filter(g=>g.id!==id);await saveState();renderGastos();updateMetrics();}
+function filtCat(cat,btn){catFilter=cat;document.querySelectorAll('.pill').forEach(b=>b.classList.remove('active'));btn.classList.add('active');renderGastos();}
+function renderGastos(){
+  const lista=state.gastos.filter(g=>catFilter==='todas'||g.categoria===catFilter).sort((a,b)=>b.data.localeCompare(a.data));
+  const el=qs('gastosList');
+  if(!lista.length){el.innerHTML='<div class="empty">Nenhum gasto registrado.</div>';return;}
+  el.innerHTML=lista.map(g=>`<div class="item"><div style="flex:1"><div class="i-name">${g.descricao}</div><div class="i-sub">${CATS[g.categoria]||g.categoria} · ${g.data}</div></div><div style="font-size:13px;font-weight:500;white-space:nowrap">${fmt(g.valor)}</div><button class="del-btn" onclick="delGasto(${g.id})">🗑</button></div>`).join('');
+}
+
+// ═══════════════════════════════════════════════════════════
+// METAS — cálculo com % da renda
+// ═══════════════════════════════════════════════════════════
+function calcMeta(m,renda){
+  const hoje=new Date(),restante=Math.max(0,m.valor-m.guardado);
+  let meses=null,porMes=null,porMesPct=null;
+  if(m.prazo){const p=new Date(m.prazo+'-01');meses=Math.max(1,Math.round((p-hoje)/(1000*60*60*24*30)));porMes=restante/meses;porMesPct=renda>0?(porMes/renda)*100:null;}
+  const pctConc=m.valor>0?Math.min(100,(m.guardado/m.valor)*100):0;
+  const concluida=m.guardado>=m.valor;
+  let viab=null;
+  if(renda>0&&porMesPct!==null)viab=porMesPct<=10?'ok':porMesPct<=25?'medio':'dificil';
+  return{restante,meses,porMes,porMesPct,pctConc,concluida,viab};
+}
+
+function metaCardHTML(m,renda,ownerKey,allowDel,delFn){
+  const c=calcMeta(m,renda);
+  const barC=c.concluida?'var(--green)':c.pctConc>=50?'var(--amber)':'var(--red)';
+  const bCls=c.concluida?'g':c.pctConc>=50?'a':'r';
+  const vMsg={ok:{t:'Tranquilo — cabe bem no orçamento',c:'ok'},medio:{t:'Exige disciplina — reveja gastos extras',c:''},dificil:{t:'Muito pesado — considere ampliar o prazo',c:'bad'}};
+  return`<div class="meta-card">
+    <div class="meta-head">
+      <span style="font-size:20px">${TIPOS[m.tipo]||'🎯'}</span>
+      <div style="flex:1"><div style="font-size:13px;font-weight:500;color:var(--tx)">${m.nome}</div>
+      <div style="font-size:12px;color:var(--tx2);margin-top:1px">${c.concluida?'Meta atingida!':fmt(m.guardado)+' de '+fmt(m.valor)}${m.prazo?' · '+m.prazo.replace('-','/'):''}
+      </div></div>
+      ${ownerKey?`<span class="badge ${ownerKey}" style="margin-right:4px">${PROFILES[ownerKey]?.ini||ownerKey}</span>`:''}
+      <span class="badge ${bCls}">${Math.round(c.pctConc)}%</span>
+      ${allowDel?`<button class="del-btn" onclick="${delFn}(${m.id})">🗑</button>`:''}
+    </div>
+    <div class="pbar"><div class="pfill" style="width:${c.pctConc}%;background:${barC}"></div></div>
+    ${!c.concluida&&c.porMes!=null?`<div class="meta-stats">
+      <div class="ms"><div class="ms-lbl">Guardar por mês</div><div class="ms-val g">${fmt(c.porMes)}</div></div>
+      <div class="ms"><div class="ms-lbl">% da renda</div><div class="ms-val ${c.viab==='ok'?'g':c.viab==='medio'?'a':'r'}">${c.porMesPct!=null?pct(c.porMesPct):'—'}</div></div>
+      <div class="ms"><div class="ms-lbl">Falta guardar</div><div class="ms-val">${fmt(c.restante)}</div></div>
+      <div class="ms"><div class="ms-lbl">Meses restantes</div><div class="ms-val">${c.meses} ${c.meses===1?'mês':'meses'}</div></div>
+    </div>${c.viab?`<div class="alert-bar ${vMsg[c.viab].c}">${vMsg[c.viab].t}</div>`:''}`
+    :c.concluida?'':'<div class="alert-bar" style="margin-top:7px">Adicione um prazo para ver o cálculo mensal.</div>'}
+  </div>`;
+}
+
+async function addMeta(){
+  const n=qs('mNome').value.trim(),t=qs('mTipo').value,v=parseFloat(qs('mValor').value),g=parseFloat(qs('mGuardado').value)||0,p=qs('mPrazo').value;
+  if(!n||!v||v<=0){alert('Preencha nome e valor.');return;}
+  state.metas.push({id:Date.now(),nome:n,tipo:t,valor:v,guardado:g,prazo:p});
+  ['mNome','mValor','mGuardado','mPrazo'].forEach(id=>qs(id).value='');
+  await saveState();renderMetas();
+}
+async function delMeta(id){state.metas=state.metas.filter(m=>m.id!==id);await saveState();renderMetas();}
+function renderMetas(){
+  const el=qs('metasList');
+  if(!state.metas.length){el.innerHTML='<div class="empty">Nenhuma meta individual cadastrada.</div>';return;}
+  el.innerHTML=state.metas.map(m=>metaCardHTML(m,state.renda,null,true,'delMeta')).join('');
+}
+
+// ═══════════════════════════════════════════════════════════
+// DÍVIDAS
+// ═══════════════════════════════════════════════════════════
+function dividaCardHTML(d,ownerKey,allowDel,delFn){
+  const restante=d.total-d.pago,p=Math.min(100,Math.round(d.pago/d.total*100));
+  const mesesR=d.parcela>0?Math.ceil(restante/d.parcela):null;
+  const barC=p>=75?'var(--green)':p>=40?'var(--amber)':'var(--red)';
+  return`<div class="meta-card">
+    <div class="meta-head">
+      <span style="font-size:20px">💳</span>
+      <div style="flex:1"><div style="font-size:13px;font-weight:500;color:var(--tx)">${d.nome}</div>
+      <div style="font-size:12px;color:var(--tx2);margin-top:1px">Restam ${fmt(restante)}${d.parcela?' · '+fmt(d.parcela)+'/mês':''}${d.juros?' · '+d.juros+'% a.m.':''}</div></div>
+      ${ownerKey?`<span class="badge ${ownerKey}" style="margin-right:4px">${PROFILES[ownerKey]?.ini||ownerKey}</span>`:''}
+      <span class="badge ${p>=75?'g':p>=40?'a':'r'}">${p}% pago</span>
+      ${allowDel?`<button class="del-btn" onclick="${delFn}(${d.id})">🗑</button>`:''}
+    </div>
+    <div class="pbar"><div class="pfill" style="width:${p}%;background:${barC}"></div></div>
+    ${mesesR?`<div style="font-size:12px;color:var(--tx2);margin-top:7px">Quitação em aprox. <strong style="color:var(--tx)">${mesesR} ${mesesR===1?'mês':'meses'}</strong></div>`:''}
+  </div>`;
+}
+
+async function addDivida(){
+  const n=qs('dNome').value.trim(),t=parseFloat(qs('dTotal').value),pg=parseFloat(qs('dPago').value)||0,parc=parseFloat(qs('dParcela').value)||0,j=parseFloat(qs('dJuros').value)||0;
+  if(!n||!t||t<=0){alert('Preencha credor e valor total.');return;}
+  state.dividas.push({id:Date.now(),nome:n,total:t,pago:pg,parcela:parc,juros:j});
+  ['dNome','dTotal','dPago','dParcela','dJuros'].forEach(id=>qs(id).value='');
+  await saveState();renderDividas();updateMetrics();
+}
+async function delDivida(id){state.dividas=state.dividas.filter(d=>d.id!==id);await saveState();renderDividas();updateMetrics();}
+function renderDividas(){
+  const el=qs('dividasList');
+  if(!state.dividas.length){el.innerHTML='<div class="empty">Nenhuma dívida cadastrada.</div>';return;}
+  el.innerHTML=state.dividas.map(d=>dividaCardHTML(d,null,true,'delDivida')).join('');
+}
+
+// ═══════════════════════════════════════════════════════════
+// MÉTRICAS & RESUMO
+// ═══════════════════════════════════════════════════════════
+function totalGastosMes(st){
+  const ym=new Date().toISOString().slice(0,7);
+  return(st||state).gastos.filter(g=>g.data&&g.data.startsWith(ym)).reduce((s,g)=>s+g.valor,0);
+}
+function updateMetrics(){
+  const tg=totalGastosMes(),td=state.dividas.reduce((s,d)=>s+d.parcela,0);
+  const saldo=state.renda?state.renda-tg-td:null;
+  qs('mGastos').textContent=fmt(tg);
+  qs('mRenda').textContent=state.renda?fmt(state.renda):'—';
+  const sEl=qs('mSaldo');
+  if(saldo!=null){sEl.textContent=fmt(saldo);sEl.className='m-val '+(saldo>=0?'g':'r');}
+  else{sEl.textContent='—';sEl.className='m-val a';}
+}
+function renderResumo(){
+  const tg=totalGastosMes(),td=state.dividas.reduce((s,d)=>s+d.parcela,0);
+  const el=qs('resumoContent');
+  if(!state.renda){el.innerHTML='<div class="empty">Informe sua renda na aba Gastos.</div>';return;}
+  const saldo=state.renda-tg-td,pctG=Math.round(tg/state.renda*100),pctD=Math.round(td/state.renda*100);
+  const tmm=state.metas.filter(m=>m.guardado<m.valor).reduce((s,m)=>{const c=calcMeta(m,state.renda);return s+(c.porMes||0);},0);
+  const pctM=state.renda>0?Math.round(tmm/state.renda*100):0;
+  let h=`<div class="sbox ${saldo<0?'bad':''}"><div class="sbox-lbl">Saldo livre este mês</div><div class="sbox-val" style="color:${saldo>=0?'var(--green)':'var(--red)'}">${fmt(saldo)}</div><div style="font-size:12px;color:var(--tx2);margin-top:4px">Gastos: ${pctG}% · Parcelas: ${pctD}% · Metas: ${pctM}% da renda</div></div>`;
+  if(pctG>50)h+=`<div class="sbox warn"><strong>Atenção:</strong> gastos em ${pctG}% da renda — ideal abaixo de 50%.</div>`;
+  if(pctD>30)h+=`<div class="sbox bad"><strong>Alerta:</strong> parcelas em ${pctD}% da renda — zona de risco.</div>`;
+  if(tmm>0)h+=`<div class="sbox"><div class="sbox-lbl">Para bater todas as metas no prazo</div><div class="sbox-val" style="color:var(--green)">${fmt(tmm)}<span style="font-size:12px;font-weight:400;color:var(--tx2)"> (${pctM}% da renda)</span></div>${saldo>=tmm?'<div style="font-size:12px;color:var(--green);margin-top:4px">✅ Saldo cobre todas as metas!</div>':'<div style="font-size:12px;color:var(--red);margin-top:4px">⚠️ Saldo insuficiente — reveja prazos ou reduza gastos.</div>'}</div>`;
+  if(pctG<=50&&pctD<=20&&saldo>0)h+=`<div class="sbox">✅ <strong>Finanças saudáveis!</strong> Dentro dos limites recomendados.</div>`;
+  el.innerHTML=h;renderCatChart();
+}
+function renderCatChart(){
+  const ym=new Date().toISOString().slice(0,7),pc={};
+  state.gastos.filter(g=>g.data&&g.data.startsWith(ym)).forEach(g=>{pc[g.categoria]=(pc[g.categoria]||0)+g.valor;});
+  const cats=Object.keys(pc),cc=qs('chartCard');
+  if(!cats.length){cc.style.display='none';return;}
+  cc.style.display='block';
+  if(chartObj)chartObj.destroy();
+  chartObj=new Chart(qs('catChart'),{type:'doughnut',data:{labels:cats.map(c=>CATS[c]||c),datasets:[{data:cats.map(c=>pc[c]),backgroundColor:cats.map(c=>CATCLR[c]||'#888'),borderWidth:0}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:true,position:'bottom',labels:{color:dark?'#f0efeb':'#1a1a18',font:{size:11},boxWidth:12,padding:10}}}}});
+}
+
+// ═══════════════════════════════════════════════════════════
+// CASAL PANEL
+// ═══════════════════════════════════════════════════════════
+async function openCasal(){
+  curProfile='casal';
+  qs('profilePicker').style.display='none';
+  qs('indPanel').style.display='none';
+  qs('casalPanel').style.display='block';
+  await renderCasal();
+}
+
+async function renderCasal(){
+  const uid=USER?.uid||'guest';
+  const si=await window.DB.getUser(uid,'state_iuri')||emptyState();
+  const sw=await window.DB.getUser(uid,'state_witoria')||emptyState();
+  const tgi=totalGastosMes(si),tgw=totalGastosMes(sw);
+  const tdi=si.dividas.reduce((s,d)=>s+d.parcela,0),tdw=sw.dividas.reduce((s,d)=>s+d.parcela,0);
+  const renda=(si.renda||0)+(sw.renda||0),gastos=tgi+tgw,saldo=renda>0?renda-gastos-tdi-tdw:null;
+  qs('cRenda').textContent=renda>0?fmt(renda):'—';
+  qs('cGastos').textContent=fmt(gastos);
+  const cs=qs('cSaldo');
+  if(saldo!=null){cs.textContent=fmt(saldo);cs.className='m-val '+(saldo>=0?'g':'r');}
+  else{cs.textContent='—';cs.className='m-val a';}
+
+  // Labels dos perfis nas seções
+  qs('casalN1').textContent='Iuri';qs('casalN2').textContent='Witoria';
+  qs('casalM1').textContent='Iuri';qs('casalM2').textContent='Witoria';
+
+  // Profile strip
+  qs('profileStrip').innerHTML=[{p:'iuri',st:si,tg:tgi,td:tdi},{p:'witoria',st:sw,tg:tgw,td:tdw}].map(({p,st,tg,td})=>{
+    const cfg=PROFILES[p],s2=st.renda?st.renda-tg-td:null;
+    return`<div class="ps-card"><div class="ps-head"><div class="mini-av" style="background:${cfg.bg};color:${cfg.color}">${cfg.ini}</div><div style="font-size:13px;font-weight:500;color:var(--tx)">${cfg.label}</div></div>
+    <div class="ms-stat">Renda</div><div class="ms-val2">${st.renda?fmt(st.renda):'—'}</div>
+    <div class="ms-stat">Gastos/mês</div><div class="ms-val2" style="color:var(--red)">${fmt(tg)}</div>
+    <div class="ms-stat">Saldo livre</div><div class="ms-val2" style="color:${s2==null?'var(--tx)':s2>=0?'var(--green)':'var(--red)'}">${s2!=null?fmt(s2):'—'}</div>
+    <div style="font-size:11px;color:var(--tx3);margin-top:2px">${st.metas.length} meta(s) · ${st.dividas.length} dívida(s)</div></div>`;
+  }).join('');
+
+  // Dívidas por perfil
+  qs('cDiv1').innerHTML=si.dividas.length?si.dividas.map(d=>dividaCardHTML(d,'iuri',false,null)).join(''):'<div class="empty">Sem dívidas.</div>';
+  qs('cDiv2').innerHTML=sw.dividas.length?sw.dividas.map(d=>dividaCardHTML(d,'witoria',false,null)).join(''):'<div class="empty">Sem dívidas.</div>';
+
+  // Metas individuais por perfil
+  qs('cMeta1').innerHTML=si.metas.length?si.metas.map(m=>metaCardHTML(m,si.renda,'iuri',false,null)).join(''):'<div class="empty">Sem metas individuais.</div>';
+  qs('cMeta2').innerHTML=sw.metas.length?sw.metas.map(m=>metaCardHTML(m,sw.renda,'witoria',false,null)).join(''):'<div class="empty">Sem metas individuais.</div>';
+
+  // Metas conjuntas
+  await renderMetasConj();
+}
+
+async function addMetaConjunta(){
+  const n=qs('cmNome').value.trim(),t=qs('cmTipo').value,v=parseFloat(qs('cmValor').value),g=parseFloat(qs('cmGuardado').value)||0,p=qs('cmPrazo').value;
+  if(!n||!v||v<=0){alert('Preencha nome e valor.');return;}
+  const uid=USER?.uid||'guest';
+  const conj=await window.DB.getUser(uid,'metas_conjuntas')||{metas:[]};
+  conj.metas.push({id:Date.now(),nome:n,tipo:t,valor:v,guardado:g,prazo:p});
+  await window.DB.setUser(uid,'metas_conjuntas',conj);
+  ['cmNome','cmValor','cmGuardado','cmPrazo'].forEach(id=>qs(id).value='');
+  await renderMetasConj();
+}
+
+async function delMetaConj(id){
+  const uid=USER?.uid||'guest';
+  const conj=await window.DB.getUser(uid,'metas_conjuntas')||{metas:[]};
+  conj.metas=conj.metas.filter(m=>m.id!==id);
+  await window.DB.setUser(uid,'metas_conjuntas',conj);
+  await renderMetasConj();
+}
+
+async function renderMetasConj(){
+  const uid=USER?.uid||'guest';
+  const conj=await window.DB.getUser(uid,'metas_conjuntas')||{metas:[]};
+  const si=await window.DB.getUser(uid,'state_iuri')||emptyState();
+  const sw=await window.DB.getUser(uid,'state_witoria')||emptyState();
+  const rendaTotal=(si.renda||0)+(sw.renda||0);
+  const el=qs('cMetasConj');
+  if(!conj.metas.length){el.innerHTML='<div class="empty">Nenhuma meta conjunta cadastrada ainda.</div>';return;}
+  const vMsg={ok:'Tranquilo — cabe bem na renda combinada do casal',medio:'Exige disciplina — revisem os gastos juntos',dificil:'Muito pesado — considerem ampliar o prazo'};
+  el.innerHTML=conj.metas.map(m=>{
+    const c=calcMeta(m,rendaTotal),barC=c.concluida?'var(--green)':c.pctConc>=50?'var(--amber)':'var(--red)';
+    const bCls=c.concluida?'g':c.pctConc>=50?'a':'r';
+    return`<div class="meta-card" style="border-left:3px solid var(--tx2)">
+      <div class="meta-head"><span style="font-size:20px">${TIPOS[m.tipo]||'🎯'}</span>
+      <div style="flex:1"><div style="font-size:13px;font-weight:500;color:var(--tx)">${m.nome}</div>
+      <div style="font-size:12px;color:var(--tx2);margin-top:1px">${c.concluida?'Meta atingida!':fmt(m.guardado)+' de '+fmt(m.valor)}${m.prazo?' · '+m.prazo.replace('-','/'):''}
+      </div></div>
+      <span class="badge ${bCls}">${Math.round(c.pctConc)}%</span>
+      <button class="del-btn" onclick="delMetaConj(${m.id})">🗑</button></div>
+      <div class="pbar"><div class="pfill" style="width:${c.pctConc}%;background:${barC}"></div></div>
+      ${!c.concluida&&c.porMes!=null?`<div class="meta-stats">
+        <div class="ms"><div class="ms-lbl">Guardar/mês (juntos)</div><div class="ms-val g">${fmt(c.porMes)}</div></div>
+        <div class="ms"><div class="ms-lbl">% da renda combinada</div><div class="ms-val ${c.viab==='ok'?'g':c.viab==='medio'?'a':'r'}">${c.porMesPct!=null?pct(c.porMesPct):'—'}</div></div>
+        <div class="ms"><div class="ms-lbl">Falta guardar</div><div class="ms-val">${fmt(c.restante)}</div></div>
+        <div class="ms"><div class="ms-lbl">Meses restantes</div><div class="ms-val">${c.meses} ${c.meses===1?'mês':'meses'}</div></div>
+      </div>${c.viab?`<div class="alert-bar ${c.viab==='ok'?'ok':c.viab==='dificil'?'bad':''}">${vMsg[c.viab]}</div>`:''}`:''}
+    </div>`;
+  }).join('');
+}
+
+function renderAll(){renderGastos();renderMetas();renderDividas();updateMetrics();}
+
+// ═══════════════════════════════════════════════════════════
+// PWA — registra o service worker para permitir instalação
+// no celular (ícone na tela inicial) e uso offline.
+// ═══════════════════════════════════════════════════════════
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/service-worker.js')
+      .catch(err => console.warn('Service worker não registrado:', err));
+  });
+}
+</script>
+</body>
+</html>
